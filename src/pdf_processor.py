@@ -1,71 +1,176 @@
-import fitz  # PyMuPDF
+"""
+pdf_processor.py
+────────────────
+Responsible for:
+  1. Opening a PDF with PyMuPDF.
+  2. Extracting words and their bboxes (for JSON export).
+  3. Building, per page, a flat text string + a character-offset-to-BoundingBox
+     mapping using page.get_text("rawdict") — no search_for() anywhere.
+"""
+from __future__ import annotations
+
 import json
 import os
-from typing import List, Dict, Any
+from typing import List, Tuple
+
+import fitz  # PyMuPDF
+
+from src.models import BlockIndex, BoundingBox
+
 
 class PDFProcessor:
-    def __init__(self, input_path: str):
+    def __init__(self, input_path: str) -> None:
         self.input_path = input_path
-        self.doc = fitz.open(input_path)
-        
-    def extract_words_and_bboxes(self) -> List[Dict[str, Any]]:
-        """
-        Extracts all words along with their exact coordinates.
-        Returns a list of dictionaries with page, word, and coordinates.
-        """
-        extracted_data = []
-        
-        for page_num in range(len(self.doc)):
-            page = self.doc.load_page(page_num)
+        self.doc: fitz.Document = fitz.open(input_path)
+
+    # ─── Public API ───────────────────────────────────────────────────────────
+
+    @property
+    def page_count(self) -> int:
+        return len(self.doc)
+
+    def get_page(self, page_num: int) -> fitz.Page:
+        """Return a fitz.Page (0-based index)."""
+        return self.doc.load_page(page_num)
+
+    # ------------------------------------------------------------------
+    # Build indices BLOCK BY BLOCK
+    # ------------------------------------------------------------------
+
+    def build_block_indices(self, page_number: int) -> List[BlockIndex]:
+
+        page = self.get_page(page_number)
+
+        raw = page.get_text(
+            "rawdict",
+            flags=fitz.TEXT_PRESERVE_WHITESPACE
+        )
+
+        block_indices = []
+
+        block_counter = 0
+
+        for block in raw["blocks"]:
+
+            # Ignore image blocks
+            if block["type"] != 0:
+                continue
+
+            chars = []
+            mapping = []
+
+            for line in block["lines"]:
+
+                for span in line["spans"]:
+
+                    for ch in span["chars"]:
+
+                        c = ch["c"]
+
+                        chars.append(c)
+
+                        bbox = ch.get("bbox")
+
+                        if bbox:
+
+                            mapping.append(
+                                BoundingBox(
+                                    bbox[0],
+                                    bbox[1],
+                                    bbox[2],
+                                    bbox[3]
+                                )
+                            )
+
+                        else:
+
+                            mapping.append(None)
+
+                # preserve line break
+
+                chars.append("\n")
+                mapping.append(None)
+
+            block_indices.append(
+
+                BlockIndex(
+                    page_number=page_number,
+                    block_number=block_counter,
+                    text="".join(chars),
+                    char_to_box=mapping
+                )
+
+            )
+
+            block_counter += 1
+
+        return block_indices
+
+    # ------------------------------------------------------------------
+    # Export words (for debugging)
+    # ------------------------------------------------------------------
+
+    def extract_words_and_bboxes(self):
+
+        data = []
+
+        for page_number in range(self.page_count):
+
+            page = self.get_page(page_number)
+
             words = page.get_text("words")
-            
+
             for w in words:
-                x0, y0, x1, y1, word, block_no, line_no, word_no = w
-                extracted_data.append({
-                    "page": page_num + 1,
+
+                x0, y0, x1, y1, word, *_ = w
+
+                data.append({
+
+                    "page": page_number + 1,
+
                     "word": word,
+
                     "bbox": {
+
                         "x0": x0,
                         "y0": y0,
                         "x1": x1,
                         "y1": y1
+
                     }
+
                 })
-                
-        return extracted_data
 
-    def export_words_to_json(self, output_json_path: str):
-        """Extracts words and saves them to a JSON file."""
+        return data
+
+    def export_words_to_json(self, output_path):
+
+        os.makedirs(
+            os.path.dirname(output_path),
+            exist_ok=True
+        )
+
         data = self.extract_words_and_bboxes()
-        os.makedirs(os.path.dirname(output_json_path), exist_ok=True)
-        with open(output_json_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=4)
-        print(f"Exported {len(data)} words with bounding boxes to {output_json_path}")
 
-    def highlight_pii(self, pii_detector, output_pdf_path: str):
-        """
-        Detects PII on each page, finds its exact coordinates, and highlights it.
-        Saves the resulting PDF to output_pdf_path.
-        """
-        for page_num in range(len(self.doc)):
-            page = self.doc.load_page(page_num)
-            text = page.get_text("text")
-            
-            # Detect PII in the page text
-            pii_strings = pii_detector.detect_pii(text)
-            
-            highlights_added = 0
-            for pii_text in pii_strings:
-                # search_for finds exact coordinates of the given text
-                text_instances = page.search_for(pii_text)
-                for inst in text_instances:
-                    annot = page.add_highlight_annot(inst)
-                    annot.update()
-                    highlights_added += 1
-            
-            if highlights_added > 0:
-                print(f"Page {page_num + 1}: Highlighted {highlights_added} PII instances.")
-                
-        os.makedirs(os.path.dirname(output_pdf_path), exist_ok=True)
-        self.doc.save(output_pdf_path)
-        print(f"Saved highlighted PDF to {output_pdf_path}")
+        with open(
+            output_path,
+            "w",
+            encoding="utf8"
+        ) as f:
+
+            json.dump(
+                data,
+                f,
+                indent=4
+            )
+
+        print(
+            f"Exported {len(data)} words."
+        )
+
+    # ─── Save helpers ─────────────────────────────────────────────────────────
+
+    def save(self, output_path: str) -> None:
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        self.doc.save(output_path)
+        print(f"[pdf_processor] Saved PDF → {output_path}")
