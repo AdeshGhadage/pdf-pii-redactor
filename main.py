@@ -8,15 +8,19 @@ Pipeline:
   2. extractor      → per page: split into paragraphs and table cells
   3. detector       → detect_block() on each paragraph; detect_block() on
                        each table cell (rows/cols treated as independent units)
-  4. redactor       → highlight (default) or permanently redact
+  4. redactor       → highlight (default) or replace PII with fake values
   5. pdf_processor  → save output PDF
 
 Run:
-    python main.py [--redact] [--input <path>]
+    python main.py                    # highlight mode (default)
+    python main.py --redact           # replace PII with fake values
+    python main.py --input <path>     # custom input PDF
 
-Flags:
-    --redact   Permanently black-fill detected PII (irreversible).
-               Default is color-coded highlights.
+Outputs:
+    output/highlighted.pdf            # color-coded highlights
+    output/redacted.pdf               # PII replaced with fakes
+    output/pii_mapping.txt            # log of original → fake replacements
+    output/extracted_words.json       # word-level bounding boxes
 """
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ from typing import List
 
 from src.detector import PIIDetector
 from src.extractor import extract_page_content
+from src.faker_map import FakerMap
 from src.models import ContentType, PIIEntity
 from src.pdf_processor import PDFProcessor
 from src.redactor import Redactor
@@ -37,6 +42,7 @@ INPUT_PDF        = os.path.join(BASE_DIR, "input", "Red Herring Prospectus.pdf")
 OUTPUT_HIGHLIGHT = os.path.join(BASE_DIR, "output", "highlighted.pdf")
 OUTPUT_REDACTED  = os.path.join(BASE_DIR, "output", "redacted.pdf")
 OUTPUT_JSON      = os.path.join(BASE_DIR, "output", "extracted_words.json")
+OUTPUT_MAPPING   = os.path.join(BASE_DIR, "output", "pii_mapping.txt")
 
 
 def parse_args() -> argparse.Namespace:
@@ -44,7 +50,7 @@ def parse_args() -> argparse.Namespace:
         description="PII detection and redaction pipeline."
     )
     parser.add_argument("--redact", action="store_true",
-                        help="Permanently redact PII (default: highlight).")
+                        help="Replace PII with fake values (default: highlight).")
     parser.add_argument("--input", default=INPUT_PDF,
                         help="Path to the input PDF.")
     return parser.parse_args()
@@ -55,6 +61,37 @@ def _type_summary(entities: List[PIIEntity]) -> str:
     for e in entities:
         counts[e.pii_type] += 1
     return ", ".join(f"{t}={n}" for t, n in sorted(counts.items()))
+
+
+def _write_mapping_log(
+    entities: List[PIIEntity],
+    faker: FakerMap,
+    output_path: str,
+) -> None:
+    """Write a human-readable mapping of original → fake PII values."""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    # Deduplicate by (type, text) to keep the log concise
+    seen: set[tuple[str, str]] = set()
+    lines: list[str] = []
+
+    for e in entities:
+        key = (e.pii_type, e.text)
+        if key in seen:
+            continue
+        seen.add(key)
+        fake = faker.get(e.pii_type, e.text)
+        lines.append(f"[{e.pii_type:12s}]  {e.text}  →  {fake}")
+
+    lines.sort()
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("PII Redaction Mapping\n")
+        f.write("=" * 60 + "\n\n")
+        f.write(f"Total unique PII values: {len(lines)}\n\n")
+        for line in lines:
+            f.write(line + "\n")
+
+    print(f"[main] Wrote PII mapping log → {output_path}")
 
 
 def main() -> None:
@@ -142,9 +179,14 @@ def main() -> None:
     redactor = Redactor(processor.doc)
 
     if args.redact:
-        print("\n[main] Applying permanent redactions …")
-        count = redactor.redact(all_entities)
-        print(f"[main] Redacted {count} areas.")
+        faker = FakerMap(seed=42)
+
+        print("\n[main] Replacing PII with fake values …")
+        count = redactor.redact_with_fake(all_entities, faker)
+        print(f"[main] Replaced {count} PII occurrences.")
+
+        # Write mapping log
+        _write_mapping_log(all_entities, faker, OUTPUT_MAPPING)
     else:
         print("\n[main] Applying color-coded highlights …")
         count = redactor.highlight(all_entities)

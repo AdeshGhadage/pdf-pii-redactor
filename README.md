@@ -1,22 +1,46 @@
-# PII Redaction Pipeline
+# PII Detection & Redaction Pipeline
 
-Detects and redacts Personally Identifiable Information (PII) from PDF documents using PyMuPDF and spaCy.
+A production-grade PDF PII detection and redaction pipeline that treats
+paragraphs and table cells as independent, structured entities.
+
+## Features
+
+**Detects 9 PII categories:**
+- Full names (spaCy NER)
+- Email addresses (regex)
+- Phone numbers (regex, +91 format)
+- Company/organisation names (regex + rule-based heading parser)
+- Physical/mailing addresses (rule-based heading parser)
+- Social Security Numbers (regex)
+- Credit card numbers (regex)
+- Dates of birth (regex)
+- IP addresses (regex)
+
+**Two output modes:**
+- `--highlight` (default) — color-coded highlight annotations
+- `--redact` — replaces PII text with **fake alternatives** (consistent
+  per-document: same original → same fake everywhere)
 
 ## Project Structure
 
 ```
 pii-redaction/
-│
-├── main.py                 # Pipeline entry point
+├── main.py                 # Pipeline orchestrator
 ├── src/
-│   ├── constants.py        # PII types, colors, regex patterns, tolerances
-│   ├── models.py           # PIIEntity and BoundingBox dataclasses
-│   ├── utils.py            # Pure bbox grouping / merging utilities
-│   ├── detector.py         # PII detection (regex + spaCy NER + address heuristic)
-│   ├── pdf_processor.py    # PDF parsing via rawdict; char-offset → bbox index
-│   └── redactor.py         # Highlight and permanent redaction via PyMuPDF
-├── input/                  # Drop your PDF files here
-├── output/                 # Generated highlighted/redacted PDFs and JSON
+│   ├── constants.py        # PII types, colors, regex patterns, thresholds
+│   ├── detector.py         # All PII detection logic
+│   ├── extractor.py        # PDF page → paragraphs + table cells
+│   ├── faker_map.py        # Generates consistent fake replacements
+│   ├── models.py           # Data classes (PIIEntity, ContentBlock, etc.)
+│   ├── pdf_processor.py    # PyMuPDF wrapper: open, parse rawdict, save
+│   ├── redactor.py         # Highlight / black-fill / fake-replacement
+│   └── utils.py            # Bounding box utilities
+├── input/                  # Place input PDFs here
+├── output/                 # Generated outputs
+│   ├── highlighted.pdf     # Color-coded highlights
+│   ├── redacted.pdf        # PII replaced with fakes
+│   ├── pii_mapping.txt     # Original → fake mapping log
+│   └── extracted_words.json
 ├── requirements.txt
 └── README.md
 ```
@@ -25,49 +49,41 @@ pii-redaction/
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -r requirements.txt
+python -m spacy download en_core_web_md
 ```
-
-The spaCy model (`en_core_web_sm`) is downloaded automatically on first run.
 
 ## Usage
 
-### Highlight PII (default)
 ```bash
+# Highlight mode (default) — color-coded annotations
 python main.py
-```
-Produces `output/highlighted.pdf` with color-coded annotations:
 
-| PII Type | Color  |
-|----------|--------|
-| Email    | 🔴 Red    |
-| Phone    | 🟢 Green  |
-| Person   | 🔵 Blue   |
-| Org      | 🟠 Orange |
-| Address  | 🟣 Purple |
-
-### Permanently Redact PII
-```bash
+# Redact mode — replace PII with fake values
 python main.py --redact
-```
-Produces `output/redacted.pdf` with solid black boxes over all detected PII.
 
-### Custom input file
-```bash
-python main.py --input /path/to/document.pdf
+# Custom input
+python main.py --input path/to/document.pdf --redact
+```
+
+## Example Mapping Output
+
+```
+[EMAIL       ]  rashi.patil@gmail.com  →  john.doe@example.com
+[PERSON      ]  Rashi Patil           →  John Doe
+[PHONE       ]  +91 9876543210        →  +91 63841 29057
+[ORG         ]  KSH International Limited  →  Acme Corp.
+[ADDRESS     ]  11/3, Village Birdewadi, Pune  →  349, Elm Boulevard, Fairview - 325772
 ```
 
 ## Architecture
 
-### Key Design Decisions
-
-| Decision | Reason |
-|---|---|
-| `page.get_text("rawdict")` | Gives per-character bounding boxes — no `search_for()` needed |
-| Char-offset → bbox mapping | spaCy `ent.start_char` / `ent.end_char` map directly to exact rectangles |
-| Regex for email & phone | Deterministic, zero false-negatives for structured patterns |
-| spaCy for PERSON & ORG | NLP handles multi-token names that regex cannot |
-| Line-grouping for addresses | GPE/LOC/FAC entities on consecutive lines are merged into one address block |
-| `PIIEntity` dataclass | Typed, inspectable, testable — no raw dictionaries passed between modules |
-| Separate `Redactor` class | Highlight and redact share the same entity list; only the annotation method differs |
+1. **PDFProcessor** — Parses `rawdict` once per page to generate `BlockIndex`
+   objects (character-level bounding box mapping).
+2. **Extractor** — Splits blocks into paragraphs (non-table) and table cells
+   (via `page.find_tables()`).
+3. **Detector** — Runs all PII detectors on each `ContentBlock` independently.
+4. **FakerMap** — Generates deterministic fake replacements (seeded).
+5. **Redactor** — Applies highlight annotations or white-fills + overlays
+   fake text.
